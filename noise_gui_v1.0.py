@@ -16,6 +16,42 @@ from PyQt5.QtGui import QImage, QPixmap
 class NoiseWorker(QObject):
     finished = pyqtSignal(QImage, float)
 
+    # --- Custom Value Noise Implementation ---
+    def _value_noise2D(self, x, y, seed=0, **kwargs):
+        """
+        Generates a 2D Value Noise value for a given coordinate.
+        'kwargs' is used to accept unused parameters from the caller.
+        """
+        # Integer coordinates of the corners of the grid cell
+        ix, iy = int(x), int(y)
+        
+        # Fractional part of the coordinates
+        fx, fy = x - ix, y - iy
+
+        # Simple hashing function to get pseudo-random values for the corners
+        def get_rand(at_x, at_y):
+            # Use a large prime number mix to create a hash
+            hash_val = (at_x * 1619 + at_y * 31337 + seed * 52591) & 0x7fffffff
+            # Use a seeded random generator for a consistent float
+            return random.Random(hash_val).uniform(-1.0, 1.0)
+
+        # Get random values at the four corners
+        c00 = get_rand(ix, iy)
+        c10 = get_rand(ix + 1, iy)
+        c01 = get_rand(ix, iy + 1)
+        c11 = get_rand(ix + 1, iy + 1)
+        
+        # Smooth interpolation
+        u = 6 * fx**5 - 15 * fx**4 + 10 * fx**3
+        v = 6 * fy**5 - 15 * fy**4 + 10 * fy**3
+        
+        # Interpolate along x-axis
+        lerp_x1 = c00 * (1 - u) + c10 * u
+        lerp_x2 = c01 * (1 - u) + c11 * u
+        
+        # Interpolate along y-axis
+        return lerp_x1 * (1 - v) + lerp_x2 * v
+
     def generate(self, params, width, height):
         start_time = time.time()
 
@@ -25,7 +61,7 @@ class NoiseWorker(QObject):
         elif "Simplex" in noise_type:
             noise_map = self._generate_fbm_gradient(params, width, height, noise.snoise2)
         elif "Value" in noise_type:
-             noise_map = self._generate_fbm_gradient(params, width, height, noise.vnoise2)
+            noise_map = self._generate_fbm_gradient(params, width, height, self._value_noise2D)
         elif "Cellular" in noise_type:
             noise_map = self._generate_fbm_cellular(params, width, height)
         
@@ -45,6 +81,7 @@ class NoiseWorker(QObject):
         self.finished.emit(image.copy(), time.time() - start_time)
 
     def _generate_fbm_gradient(self, params, width, height, noise_func):
+        # --- FIX: Reverted to pixel-by-pixel loop to fix TypeError ---
         noise_map = np.zeros((height, width))
         
         def fade(t): return 6 * t**5 - 15 * t**4 + 10 * t**3
@@ -58,15 +95,15 @@ class NoiseWorker(QObject):
                     if params["seamless"]:
                         s, t = x / width, y / height
                         blend_s, blend_t = fade(s), fade(t)
-                        n1 = noise_func(x * scale, y * scale, octaves=1, base=params["seed"])
-                        n2 = noise_func((x - width) * scale, y * scale, octaves=1, base=params["seed"])
-                        n3 = noise_func(x * scale, (y - height) * scale, octaves=1, base=params["seed"])
-                        n4 = noise_func((x - width) * scale, (y - height) * scale, octaves=1, base=params["seed"])
+                        n1 = noise_func(x * scale, y * scale, base=params["seed"], octaves=1)
+                        n2 = noise_func((x - width) * scale, y * scale, base=params["seed"], octaves=1)
+                        n3 = noise_func(x * scale, (y - height) * scale, base=params["seed"], octaves=1)
+                        n4 = noise_func((x - width) * scale, (y - height) * scale, base=params["seed"], octaves=1)
                         h_blend1 = n1 * (1 - blend_s) + n2 * blend_s
                         h_blend2 = n3 * (1 - blend_s) + n4 * blend_s
                         noise_val = h_blend1 * (1 - blend_t) + h_blend2 * blend_t
                     else:
-                        noise_val = noise_func(x * scale, y * scale, octaves=1, base=params["seed"])
+                        noise_val = noise_func(x * scale, y * scale, base=params["seed"], octaves=1)
                     total += noise_val * amplitude
                     max_value += amplitude
                     octave_frequency *= params["lacunarity"]
@@ -84,7 +121,6 @@ class NoiseWorker(QObject):
             combined_frequency = params["frequency"] * octave_frequency
             octave_noise = self._single_cellular_octave(params, width, height, combined_frequency, i)
             
-            # --- FIX: Normalize before applying gain for correct appearance ---
             min_val, max_val = np.min(octave_noise), np.max(octave_noise)
             if max_val != min_val:
                 octave_noise = (octave_noise - min_val) / (max_val - min_val)
@@ -145,6 +181,7 @@ class NoiseGeneratorApp(QMainWindow):
 
         controls_layout = QFormLayout()
         self.noise_type_combo = QComboBox()
+        # FIX: Re-added "Value" noise
         self.noise_type_combo.addItems(["Perlin", "Simplex", "Value", "Cellular"])
         self.seed_spinbox = QSpinBox(); self.seed_spinbox.setRange(0, 99999)
         self.freq_slider = QSlider(Qt.Horizontal); self.freq_slider.setRange(1, 400); self.freq_slider.setValue(20)
